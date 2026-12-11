@@ -27,6 +27,30 @@ const IID IID_IAudioCaptureClient = __uuidof(IAudioCaptureClient);
 
 IAudioClient *pAudioClient;
 IAudioCaptureClient *pCaptureClient;
+void setUpRecording();
+
+HHOOK keyboardHook;
+LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
+
+int main() {
+    setUpRecording();
+
+    // TODO: start worker threads
+
+    keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, nullptr, 0);
+    if (keyboardHook == nullptr) {
+        cout << "Couldn't set up the keyboard hook\n";
+        exit(-1);
+    }
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    return 0;
+}
 
 inline void checkError(HRESULT rc) {
     if (rc == S_OK) {
@@ -71,7 +95,35 @@ void setUpRecording() {
     checkError(rc);
 }
 
-int main() {
-    setUpRecording();
-    return 0;
+LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    static bool ctrl = false, alt = false;
+    auto kb = (KBDLLHOOKSTRUCT*)lParam;
+
+    if (nCode == HC_ACTION) {
+        if (wParam == WM_SYSKEYDOWN || wParam == WM_KEYDOWN) {
+            if (kb->vkCode == VK_LCONTROL) {
+                ctrl = true;
+            }
+            else if (kb->vkCode == VK_LMENU) {
+                alt = true;
+            }
+            else if (kb->vkCode == 'R' && ctrl && alt) {
+                cout << "Recording started\n";
+            }
+        }
+        else if (wParam == WM_SYSKEYUP || wParam == WM_KEYUP) {
+            if (kb->vkCode == VK_LCONTROL) {
+                ctrl = false;
+            }
+            else if (kb->vkCode == VK_LMENU) {
+                alt = false;
+            }
+        }
+    }
+
+    return CallNextHookEx(keyboardHook, nCode, wParam, lParam);
+}
+
+void writeWorker(BYTE *data, uint32_t size) {
+
 }
