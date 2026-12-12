@@ -8,6 +8,7 @@
 #include <thread>
 #include <string>
 #include <comdef.h>
+#include <atomic>
 
 using namespace std;
 
@@ -16,9 +17,11 @@ using namespace std;
 thread readerThread; // this will capture the data and place it in memory
 thread writerThread; // this will write a memory buffer to disk
 
+atomic<bool> recording{false}; // TODO: the reader thread could read one extra duration, even after the recording was paused
+
 #define RECORD_BEFORE_WRITING_SECONDS 5
 #define UNITS_PER_SECOND 10000000
-#define UNITS_PER_MILI (UNITS_PER_SECOND / 1000)
+#define UNITS_PER_MILLI (UNITS_PER_SECOND / 1000)
 
 const CLSID CLSID_MMDeviceEnumerator = __uuidof(MMDeviceEnumerator);
 const IID IID_IMMDeviceEnumerator = __uuidof(IMMDeviceEnumerator);
@@ -28,6 +31,13 @@ const IID IID_IAudioCaptureClient = __uuidof(IAudioCaptureClient);
 IAudioClient *pAudioClient;
 IAudioCaptureClient *pCaptureClient;
 void setUpRecording();
+void startRecording();
+double actualDuration; // in ms
+
+WAVEFORMATEX *pWfx;
+BYTE *buffer1, *buffer2;
+BYTE *readBuffer, *writeBuffer;
+UINT32 buffersSize;
 
 HHOOK keyboardHook;
 LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
@@ -35,7 +45,14 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
 int main() {
     setUpRecording();
 
-    // TODO: start worker threads
+    buffersSize = 2 * pWfx->nAvgBytesPerSec;
+    buffer1 = new BYTE[buffersSize];
+    buffer2 = new BYTE[buffersSize];
+    readBuffer = buffer1;
+    writeBuffer = buffer2;
+
+    readerThread = thread(startRecording);
+    writerThread = thread(writeWorker);
 
     keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, nullptr, 0);
     if (keyboardHook == nullptr) {
@@ -48,6 +65,12 @@ int main() {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+
+    delete[] buffer1;
+    delete[] buffer2;
+
+    readerThread.join();
+    writerThread.join();
 
     return 0;
 }
@@ -72,27 +95,26 @@ void setUpRecording() {
     checkError(rc);
 
     IMMDevice *pDevice;
-    rc = pEnumerator->GetDefaultAudioEndpoint(EDataFlow::eCapture, ERole::eConsole, &pDevice);
+    rc = pEnumerator->GetDefaultAudioEndpoint(EDataFlow::eRender, ERole::eConsole, &pDevice);
     checkError(rc);
 
     rc = pDevice->Activate(IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&pAudioClient);
     checkError(rc);
 
-    WAVEFORMATEX *pWfx;
     rc = pAudioClient->GetMixFormat(&pWfx);
     checkError(rc);
-    const DWORD FREQUENCY = pWfx->nSamplesPerSec;
 
-    rc = pAudioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, RECORD_BEFORE_WRITING_SECONDS * UNITS_PER_SECOND, 0, pWfx, NULL);
+    rc = pAudioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, UNITS_PER_SECOND, 0, pWfx, NULL);
     checkError(rc);
 
-    const int audioFrameSize = pWfx->nChannels * pWfx->wBitsPerSample / 8; // NOTE: size in bytes
-    uint32_t audioBufferSize; // NOTE: size in audio frames, not bytes
+    UINT32 audioBufferSize; // NOTE: size in audio frames, not bytes
     rc = pAudioClient->GetBufferSize(&audioBufferSize);
     checkError(rc);
 
     rc = pAudioClient->GetService(IID_IAudioCaptureClient, (void**)(&pCaptureClient));
     checkError(rc);
+
+    actualDuration = (double) UNITS_PER_SECOND * audioBufferSize / pWfx->nSamplesPerSec / UNITS_PER_MILLI;
 }
 
 LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -108,7 +130,15 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 alt = true;
             }
             else if (kb->vkCode == 'R' && ctrl && alt) {
-                cout << "Recording started\n";
+                bool state = recording.load();
+
+                if (state == true) {
+                    recording.store(false);
+                    printf("Paused\n");
+                }
+                else {
+                    recording.store(true);
+                }
             }
         }
         else if (wParam == WM_SYSKEYUP || wParam == WM_KEYUP) {
@@ -124,6 +154,53 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     return CallNextHookEx(keyboardHook, nCode, wParam, lParam);
 }
 
-void writeWorker(BYTE *data, uint32_t size) {
+void writeWorker() {
 
+}
+
+void startRecording() {
+    pAudioClient->Start();
+
+    cout << "Started recording\n";
+
+    while (true) {
+        // TODO: replace spinlock
+        while (recording.load() == false);
+        Sleep(actualDuration / 2);
+
+        UINT32 packetLength;
+        auto rc = pCaptureClient->GetNextPacketSize(&packetLength);
+        checkError(rc);
+
+        UINT32 readIndex = 0;
+
+        while (packetLength != 0) {
+            BYTE *rawData;
+            UINT32 numFrames;
+            DWORD flags;
+            rc = pCaptureClient->GetBuffer(&rawData, &numFrames, &flags, NULL, NULL);
+            checkError(rc);
+
+            if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
+                memset(readBuffer + readIndex, 0, numFrames * pWfx->nBlockAlign);
+            }
+            else {
+                memcpy(readBuffer + readIndex, rawData, numFrames * pWfx->nBlockAlign);
+            }
+
+            readIndex += numFrames * pWfx->nBlockAlign;
+
+            rc = pCaptureClient->ReleaseBuffer(numFrames);
+            checkError(rc);
+            rc = pCaptureClient->GetNextPacketSize(&packetLength);
+            checkError(rc);
+        }
+
+        cout << "Time to write\n";
+    }
+
+    // TODO: get to this
+    cout << "Stopped recording\n";
+
+    pAudioClient->Stop();
 }
