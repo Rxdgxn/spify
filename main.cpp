@@ -9,15 +9,18 @@
 #include <string>
 #include <comdef.h>
 #include <atomic>
+#include <semaphore>
+#include <barrier>
 
 using namespace std;
-
-// TODO: (in the far future) investigate double buffering caused by the device buffer and the reader buffer
 
 thread readerThread; // this will capture the data and place it in memory
 thread writerThread; // this will write a memory buffer to disk
 
-atomic<bool> recording{false}; // TODO: the reader thread could read one extra duration, even after the recording was paused
+counting_semaphore beginWriting(0);
+barrier syncPointAfterBurst(2);
+
+bool recording = false; // TODO: the reader thread could read one extra duration, even after the recording was paused
 
 #define RECORD_BEFORE_WRITING_SECONDS 5
 #define UNITS_PER_SECOND 10000000
@@ -32,12 +35,14 @@ IAudioClient *pAudioClient;
 IAudioCaptureClient *pCaptureClient;
 void setUpRecording();
 void startRecording();
+void writeWorker();
 double actualDuration; // in ms
 
 WAVEFORMATEX *pWfx;
 BYTE *buffer1, *buffer2;
 BYTE *readBuffer, *writeBuffer;
 UINT32 buffersSize;
+UINT32 burstLength = -1; // for the worker thread
 
 HHOOK keyboardHook;
 LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
@@ -107,6 +112,13 @@ void setUpRecording() {
     rc = pAudioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, UNITS_PER_SECOND, 0, pWfx, NULL);
     checkError(rc);
 
+    if (pWfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+        auto ext = (WAVEFORMATEXTENSIBLE*)pWfx;
+        if (ext->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) {
+            pWfx->wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+        }
+    }
+
     UINT32 audioBufferSize; // NOTE: size in audio frames, not bytes
     rc = pAudioClient->GetBufferSize(&audioBufferSize);
     checkError(rc);
@@ -130,14 +142,12 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 alt = true;
             }
             else if (kb->vkCode == 'R' && ctrl && alt) {
-                bool state = recording.load();
-
-                if (state == true) {
-                    recording.store(false);
+                if (recording) {
+                    recording = false;
                     printf("Paused\n");
                 }
                 else {
-                    recording.store(true);
+                    recording = true;
                 }
             }
         }
@@ -155,7 +165,59 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 }
 
 void writeWorker() {
+    int iteration = 0;
 
+    while (true) {
+        iteration++;
+        // TODO: improve this
+        string name = "output" + to_string(iteration) + ".wav";
+        ofstream out(name, ios::binary);
+
+        UINT32 dataSize = 0;
+        UINT32 blocSize = 0x10;
+        UINT16 bytePerBlock = pWfx->nChannels * pWfx->wBitsPerSample / 8;
+
+        out.write("RIFF", 4);
+        out.write("____", 4);
+        out.write("WAVE", 4);
+
+        out.write("fmt ", 4);
+        out.write((const char*)&blocSize, 4);
+        out.write((const char*)&pWfx->wFormatTag, 2);
+        out.write((const char*)&pWfx->nChannels, 2);
+        out.write((const char*)&pWfx->nSamplesPerSec, 4);
+        out.write((const char*)&pWfx->nAvgBytesPerSec, 4);
+        out.write((const char*)&bytePerBlock, 2);
+        out.write((const char*)&pWfx->wBitsPerSample, 2);
+        out.write("data", 4);
+        out.write("____", 4);
+
+        syncPointAfterBurst.arrive_and_wait();
+
+        while (true) {
+            beginWriting.acquire();
+
+            if (burstLength == -1) {
+                break;
+            }
+            
+            // NOTE: this should be fine, as ofstream uses buffering
+            out.write((const char*)writeBuffer, burstLength);
+            dataSize += burstLength;
+
+            syncPointAfterBurst.arrive_and_wait();
+        }
+
+        UINT32 fileSize = dataSize + 36;
+
+        out.seekp(4);
+        out.write((const char *)&fileSize, 4);
+
+        out.seekp(40);
+        out.write((const char *)&dataSize, 4);
+
+        out.close();
+    }
 }
 
 void startRecording() {
@@ -164,9 +226,16 @@ void startRecording() {
     cout << "Started recording\n";
 
     while (true) {
-        // TODO: replace spinlock
-        while (recording.load() == false);
         Sleep(actualDuration / 2);
+
+        // TODO: make this cpu friendly
+        while (recording == false) {
+            if (burstLength != -1) {
+                syncPointAfterBurst.arrive_and_wait();
+                burstLength = -1; // NOTE: this assumes that the writer thread will be awakened and will break of the loop, before another recording begins and so burstLength is rewritten (which is reasonable enough)
+                beginWriting.release();
+            }
+        };
 
         UINT32 packetLength;
         auto rc = pCaptureClient->GetNextPacketSize(&packetLength);
@@ -181,13 +250,7 @@ void startRecording() {
             rc = pCaptureClient->GetBuffer(&rawData, &numFrames, &flags, NULL, NULL);
             checkError(rc);
 
-            if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                memset(readBuffer + readIndex, 0, numFrames * pWfx->nBlockAlign);
-            }
-            else {
-                memcpy(readBuffer + readIndex, rawData, numFrames * pWfx->nBlockAlign);
-            }
-
+            memcpy(readBuffer + readIndex, rawData, numFrames * pWfx->nBlockAlign);
             readIndex += numFrames * pWfx->nBlockAlign;
 
             rc = pCaptureClient->ReleaseBuffer(numFrames);
@@ -196,7 +259,15 @@ void startRecording() {
             checkError(rc);
         }
 
-        cout << "Time to write\n";
+        if (readIndex == 0) {
+            memset(readBuffer, 0, pWfx->nAvgBytesPerSec / 2);
+            readIndex = pWfx->nAvgBytesPerSec / 2;
+        }
+
+        syncPointAfterBurst.arrive_and_wait();
+        burstLength = readIndex;
+        swap(readBuffer, writeBuffer);
+        beginWriting.release();
     }
 
     // TODO: get to this

@@ -1,1 +1,1 @@
-cl User32.lib Gdi32.lib Ole32.lib main.cpp
+cl /std:c++20 User32.lib Gdi32.lib Ole32.lib main.cpp
