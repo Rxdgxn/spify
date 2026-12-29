@@ -18,9 +18,10 @@ thread readerThread; // this will capture the data and place it in memory
 thread writerThread; // this will write a memory buffer to disk
 
 counting_semaphore beginWriting(0);
+counting_semaphore beginRecording(0);
 barrier syncPointAfterBurst(2);
 
-bool recording = false; // TODO: the reader thread could read one extra duration, even after the recording was paused
+atomic<bool> recording{false}; // TODO: the reader thread could read one extra duration, even after the recording was paused
 
 #define RECORD_BEFORE_WRITING_SECONDS 5
 #define UNITS_PER_SECOND 10000000
@@ -92,7 +93,7 @@ inline void checkError(HRESULT rc) {
 }
 
 void setUpRecording() {
-    auto rc = CoInitialize(NULL); // TODO: this might need to also be called on the reader thread
+    auto rc = CoInitialize(NULL);
     checkError(rc);
 
     IMMDeviceEnumerator *pEnumerator;
@@ -148,6 +149,7 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 }
                 else {
                     recording = true;
+                    beginRecording.release();
                 }
             }
         }
@@ -228,13 +230,14 @@ void startRecording() {
     while (true) {
         Sleep(actualDuration / 2);
 
-        // TODO: make this cpu friendly
-        while (recording == false) {
+        if (recording == false) {
             if (burstLength != -1) {
                 syncPointAfterBurst.arrive_and_wait();
                 burstLength = -1; // NOTE: this assumes that the writer thread will be awakened and will break of the loop, before another recording begins and so burstLength is rewritten (which is reasonable enough)
                 beginWriting.release();
             }
+
+            beginRecording.acquire();
         };
 
         UINT32 packetLength;
